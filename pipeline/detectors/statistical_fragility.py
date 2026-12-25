@@ -20,6 +20,21 @@ from pipeline.detectors.base import BaseDetector, DetectorResult
 logger = logging.getLogger(__name__)
 
 
+# AACT labels arms OG000/OG001 (outcome), BG000/BG001 (baseline) and
+# EG000/EG001 (events); older extracts used P1/P2. Arm A is the first group,
+# arm B the second, whichever scheme the snapshot uses.
+_ARM_A_CODES = frozenset({"P1", "OG000", "BG000", "EG000"})
+_ARM_B_CODES = frozenset({"P2", "OG001", "BG001", "EG001"})
+# Only count-type measures can be read as event counts; a MEAN or MEDIAN is not.
+_COUNT_PARAM_TYPES = frozenset({"COUNT_OF_PARTICIPANTS", "NUMBER", "COUNT_OF_UNITS"})
+
+
+def _arm_rows(df: pd.DataFrame, arm: str) -> pd.DataFrame:
+    """Rows of ``df`` belonging to arm ``"A"`` or ``"B"`` under either labelling."""
+    codes = _ARM_A_CODES if arm == "A" else _ARM_B_CODES
+    return df[df["ctgov_group_code"].isin(codes)]
+
+
 def compute_fragility_index(
     events_a: int, total_a: int, events_b: int, total_b: int
 ) -> int | None:
@@ -162,7 +177,7 @@ class StatisticalFragilityDetector(BaseDetector):
         """Extract 2x2 tables from AACT tables.
 
         P0-5: Rewritten to properly extract arm sizes:
-        1. Get arm groups from result_groups (P1/P2)
+        1. Get arm groups from result_groups (OG000/OG001, or legacy P1/P2)
         2. Get event counts from outcome_measurements for PRIMARY outcomes
         3. Get arm sizes from baseline_measurements ("Number Analyzed")
         4. Fallback: reported_events subjects_at_risk for N per arm
@@ -229,11 +244,19 @@ class StatisticalFragilityDetector(BaseDetector):
 
         # Pre-filter: only trials that have both P1 and P2 result groups
         rg_groups = rg.groupby("nct_id")["ctgov_group_code"].apply(set)
-        valid_ncts = set(rg_groups[rg_groups.apply(lambda s: "P1" in s and "P2" in s)].index)
+        valid_ncts = set(rg_groups[rg_groups.apply(lambda s: bool(s & _ARM_A_CODES) and bool(s & _ARM_B_CODES))].index)
         if not valid_ncts:
             return result
 
         om = om[om["nct_id"].isin(valid_ncts)]
+
+        primary_ids = None
+        oc_tbl = self._load_table("outcomes", raw_tables,
+                                  usecols=["id", "nct_id", "outcome_type"])
+        if oc_tbl is not None and not oc_tbl.empty and "outcome_type" in oc_tbl.columns:
+            primary_ids = set(
+                oc_tbl.loc[oc_tbl["outcome_type"].fillna("").str.upper().eq("PRIMARY"), "id"]
+            )
 
         # Pre-group outcome_measurements by nct_id for fast lookup
         om_grouped = {nct: grp for nct, grp in om.groupby("nct_id")}
@@ -255,16 +278,27 @@ class StatisticalFragilityDetector(BaseDetector):
                 if nct_om is None or nct_om.empty:
                     continue
 
-                # Get first outcome's data as proxy for primary
+                # Use the trial's PRIMARY outcome when the outcomes table says
+                # which it is; otherwise fall back to the first outcome listed.
                 outcome_ids = nct_om["outcome_id"].unique()
+                if primary_ids is not None:
+                    outcome_ids = [o for o in outcome_ids if o in primary_ids]
                 if len(outcome_ids) == 0:
                     continue
 
                 first_om = nct_om[nct_om["outcome_id"] == outcome_ids[0]]
-                p1_data = first_om[first_om["ctgov_group_code"] == "P1"]
-                p2_data = first_om[first_om["ctgov_group_code"] == "P2"]
+                if "param_type" in first_om.columns:
+                    first_om = first_om[
+                        first_om["param_type"].fillna("").str.upper().isin(_COUNT_PARAM_TYPES)
+                    ]
+                p1_data = _arm_rows(first_om, "A")
+                p2_data = _arm_rows(first_om, "B")
 
                 if p1_data.empty or p2_data.empty:
+                    continue
+                # Several rows per arm means several categories (e.g. responders
+                # and non-responders); which row is the event is ambiguous.
+                if len(p1_data) != 1 or len(p2_data) != 1:
                     continue
 
                 events_a = p1_data["param_value_num"].iloc[0]
@@ -316,8 +350,8 @@ class StatisticalFragilityDetector(BaseDetector):
                 count_rows["param_value_num"] = pd.to_numeric(
                     count_rows["param_value_num"], errors="coerce"
                 )
-                p1 = count_rows[count_rows["ctgov_group_code"] == "P1"]
-                p2 = count_rows[count_rows["ctgov_group_code"] == "P2"]
+                p1 = _arm_rows(count_rows, "A")
+                p2 = _arm_rows(count_rows, "B")
                 if not p1.empty and not p2.empty:
                     ta = p1["param_value_num"].iloc[0]
                     tb = p2["param_value_num"].iloc[0]
@@ -331,8 +365,8 @@ class StatisticalFragilityDetector(BaseDetector):
             nct_re["subjects_at_risk"] = pd.to_numeric(
                 nct_re["subjects_at_risk"], errors="coerce"
             )
-            p1_sar = nct_re[nct_re["ctgov_group_code"] == "P1"]["subjects_at_risk"].max()
-            p2_sar = nct_re[nct_re["ctgov_group_code"] == "P2"]["subjects_at_risk"].max()
+            p1_sar = _arm_rows(nct_re, "A")["subjects_at_risk"].max()
+            p2_sar = _arm_rows(nct_re, "B")["subjects_at_risk"].max()
             if pd.notna(p1_sar) and pd.notna(p2_sar) and p1_sar > 0 and p2_sar > 0:
                 return int(p1_sar), int(p2_sar)
 
