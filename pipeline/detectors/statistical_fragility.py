@@ -250,6 +250,14 @@ class StatisticalFragilityDetector(BaseDetector):
 
         om = om[om["nct_id"].isin(valid_ncts)]
 
+        primary_ids = None
+        oc_tbl = self._load_table("outcomes", raw_tables,
+                                  usecols=["id", "nct_id", "outcome_type"])
+        if oc_tbl is not None and not oc_tbl.empty and "outcome_type" in oc_tbl.columns:
+            primary_ids = set(
+                oc_tbl.loc[oc_tbl["outcome_type"].fillna("").str.upper().eq("PRIMARY"), "id"]
+            )
+
         # Pre-group outcome_measurements by nct_id for fast lookup
         om_grouped = {nct: grp for nct, grp in om.groupby("nct_id")}
 
@@ -270,8 +278,11 @@ class StatisticalFragilityDetector(BaseDetector):
                 if nct_om is None or nct_om.empty:
                     continue
 
-                # Get first outcome's data as proxy for primary
+                # Use the trial's PRIMARY outcome when the outcomes table says
+                # which it is; otherwise fall back to the first outcome listed.
                 outcome_ids = nct_om["outcome_id"].unique()
+                if primary_ids is not None:
+                    outcome_ids = [o for o in outcome_ids if o in primary_ids]
                 if len(outcome_ids) == 0:
                     continue
 
@@ -284,6 +295,10 @@ class StatisticalFragilityDetector(BaseDetector):
                 p2_data = _arm_rows(first_om, "B")
 
                 if p1_data.empty or p2_data.empty:
+                    continue
+                # Several rows per arm means several categories (e.g. responders
+                # and non-responders); which row is the event is ambiguous.
+                if len(p1_data) != 1 or len(p2_data) != 1:
                     continue
 
                 events_a = p1_data["param_value_num"].iloc[0]

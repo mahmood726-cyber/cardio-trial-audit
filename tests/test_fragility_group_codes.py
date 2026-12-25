@@ -48,3 +48,25 @@ def test_continuous_measure_is_not_read_as_an_event_count():
     t = _tables(("OG000", "BG000"), ("OG001", "BG001"), count_type="MEAN")
     r = StatisticalFragilityDetector().detect(MASTER, t)
     assert r.flaw_detected == [False]
+
+
+def test_primary_outcome_is_used_not_the_first_listed():
+    t = _tables(("OG000", "BG000"), ("OG001", "BG001"))
+    om = t["outcome_measurements"]
+    # outcome 1 (listed first) is secondary and non-significant; outcome 2 is primary and fragile
+    sec = om.assign(outcome_id=1, param_value_num=[10.0, 11.0])
+    pri = om.assign(outcome_id=2)
+    t["outcome_measurements"] = pd.concat([sec, pri], ignore_index=True)
+    t["outcomes"] = pd.DataFrame({"id": [1, 2], "nct_id": ["NCT1"] * 2,
+                                  "outcome_type": ["SECONDARY", "PRIMARY"]})
+    r = StatisticalFragilityDetector().detect(MASTER, t)
+    assert r.flaw_detected == [True]
+
+
+def test_ambiguous_multi_category_arm_is_skipped():
+    t = _tables(("OG000", "BG000"), ("OG001", "BG001"))
+    om = t["outcome_measurements"]
+    t["outcome_measurements"] = pd.concat([om, om.assign(param_value_num=[98.0, 80.0])],
+                                          ignore_index=True)
+    r = StatisticalFragilityDetector().detect(MASTER, t)
+    assert r.flaw_detected == [False]
